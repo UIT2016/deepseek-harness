@@ -250,24 +250,28 @@ describe('historical tool availability on the wire', () => {
     })
   })
 
-  it('loads Codex tool additions through tool-search output', async () => {
+  it('loads Codex tool additions through additional-tool declarations', async () => {
     // Codex extracts an account id from the token before contacting the mock server.
     const payload = Buffer.from(JSON.stringify({ 'https://api.openai.com/auth': { chatgpt_account_id: 'fixture-account' } })).toString('base64url')
     const token = `e30.${payload}.fixture`
     const update = addition()
-    const { requests } = await send('openai-codex', 'gpt-5.5', {
+    const { requests } = await send('openai-codex', 'gpt-5.6-luna', {
       messages: [user('first'), update], tools: [baseline, added],
       toolHistory: { tools: [baseline], updates: [{ messageId: update.id, additions: [added] }] },
     }, token)
     expect(requests).toHaveLength(1)
+    // pi-ai declares both the baseline and the newly available tool as
+    // `additional_tools` developer items rather than a tool-search exchange.
     expect(requests[0]).toMatchObject({
-      tools: [{ type: 'function', name: 'read' }],
       input: [
+        expect.objectContaining({ type: 'additional_tools', role: 'developer', tools: [
+          expect.objectContaining({ type: 'function', name: 'read' }),
+        ] }),
         { role: 'user', content: [{ type: 'input_text', text: 'first' }] },
-        { type: 'tool_search_call', execution: 'client', arguments: { query: 'search', limit: 1 } },
-        { type: 'tool_search_output', execution: 'client', tools: [
-          { type: 'function', name: 'search', description: added.description, parameters: added.parameters, defer_loading: true },
-        ] },
+        expect.objectContaining({ role: 'developer' }),
+        expect.objectContaining({ type: 'additional_tools', role: 'developer', tools: [
+          expect.objectContaining({ type: 'function', name: 'search', description: added.description, parameters: added.parameters }),
+        ] }),
         { role: 'developer', content: 'Instruction one.\nInstruction two.' },
       ],
     })
@@ -301,9 +305,10 @@ describe('historical tool availability on the wire', () => {
     })
     expect(requests).toHaveLength(1)
     expect(requests[0]).toHaveProperty('tools', [expect.objectContaining({ name: 'search' })])
+    // The rebuilt baseline carries the surviving declaration, so the announcement
+    // text that preceded the removal is folded away rather than replayed.
     expect(requests[0]).toHaveProperty('input', [
       { role: 'user', content: [{ type: 'input_text', text: 'first' }] },
-      { role: 'developer', content: 'Instruction one.\nInstruction two.' },
     ])
     expect(JSON.stringify(requests[0])).not.toContain('tool_removal')
     expect(JSON.stringify(requests[0])).not.toContain('Read a file')
