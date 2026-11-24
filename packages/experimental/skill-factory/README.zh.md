@@ -9,7 +9,7 @@ kind: "package-bundle"
 
 ## 概述
 
-这一层新增一个 Host 服务：读取某个工作区的会话历史与这些会话交付的文件，聚类其中反复出现的任务模式，并为每个有证据支撑的候选把一个 `SKILL.md` 写入该工作区的 skill 目录。profile 由此获得持久化检查点域、skill 使用指标监听，以及两个仓库自带 agent 预设不会挂载的模型工具。把它加入 profile 即可：本包同时声明了挂载 `./tool` 入口的 `skill-factory` agent 预设，运行该预设的会话会提炼自己所在的工作区。该包以实验性 bundle 形式发布，不属于任何自带 bundle。
+这个实验性 bundle 提供一个 Host 服务，从单个工作区的会话历史和交付文件中归类反复出现的任务。服务为每个有证据支撑的候选写入一份 `SKILL.md`，保存在该工作区的 skill 根目录。profile 会获得持久化检查点域和 skill 使用指标监听。单独安装该 bundle 后，运行它的 `skill-factory` agent 预设即可提炼当前工作区。该预设通过 `./tool` 挂载两个模型工具。
 
 ## 目录
 

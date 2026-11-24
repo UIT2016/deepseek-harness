@@ -9,7 +9,7 @@ English | [中文](README.zh.md)
 
 ## Summary
 
-This layer adds a host service that reads one workspace's session history and the files those sessions delivered, clusters the repeatable task patterns it finds, and authors a `SKILL.md` per evidence-backed candidate into that workspace's skill root. A profile gains the durable checkpoint domain, the skill-usage metrics listener, and two model tools the repository's own agent presets do not mount. Add it to a profile; the bundle also declares the `skill-factory` agent preset that mounts the `./tool` entry, so a session running that preset distills the workspace it runs in. The package ships as an experimental bundle and is not part of any in-box bundle.
+This experimental bundle adds a Host service that clusters recurring tasks from one Workspace's Session history and delivered files. The service writes one `SKILL.md` per evidence-backed candidate to that Workspace's skill root. The profile gains a durable checkpoint domain and a skill-usage metrics listener. Install the bundle separately and run its `skill-factory` agent preset to distill the current Workspace. That preset mounts the two model tools through `./tool`.
 
 ## Table of Contents
 

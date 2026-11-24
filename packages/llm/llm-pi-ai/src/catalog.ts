@@ -488,8 +488,11 @@ export type EveryOfferedFieldIsDocumented = AssertNever<Exclude<OfferedCompatFie
 /** Compile-time constraint that `T` is `true`. */
 type AssertTrue<T extends true> = T
 
-/** Every compat type a gate classifies, merged so one `Pick` reaches all offered fields. */
+/** All compat types classified by the field gates. */
 type UpstreamCompat = OpenAICompletionsCompat & OpenAIResponsesCompat & AnthropicMessagesCompat & BedrockCompat & MistralConversationsCompat
+
+/** Upstream values for offered fields, with absent profile fields represented by omission. */
+type OfferedUpstreamCompat = { [Field in OfferedCompatField]?: Exclude<UpstreamCompat[Field], undefined> }
 
 /**
  * Proof that each documented field carries its upstream type, not a hand-copied
@@ -501,8 +504,8 @@ type UpstreamCompat = OpenAICompletionsCompat & OpenAIResponsesCompat & Anthropi
  * union would otherwise leave configuration silently behind.
  */
 export type EveryProfileFieldMatchesUpstream = AssertTrue<
-  PiAiCompatProfile extends Partial<Pick<UpstreamCompat, OfferedCompatField>>
-    ? Partial<Pick<UpstreamCompat, OfferedCompatField>> extends PiAiCompatProfile ? true : false
+  PiAiCompatProfile extends OfferedUpstreamCompat
+    ? OfferedUpstreamCompat extends PiAiCompatProfile ? true : false
     : false
 >
 
