@@ -25,6 +25,7 @@ import {
   translationPairSourcePredicate,
 } from './translation-pairing.ts'
 import { githubSlug } from './verify-md-links.ts'
+import { resolveLocal } from './verify-package-dependencies.ts'
 
 const root = resolve(import.meta.dirname, '..')
 const PATHS = translationPairPaths('docs/config-catalog.md')
@@ -71,7 +72,7 @@ export interface CatalogEntry {
   pkg: string
   /** Repo-relative package dir, e.g. `packages/core/agent-loop`. */
   dir: string
-  /** Repo-relative entry file, `<dir>/src/index.ts`. */
+  /** Repo-relative entry file that `./src/index.js` resolves to from `<dir>`, such as `<dir>/src/index.ts`. */
   entry: string
   kind: Kind
   /** Service keys the plugin `inject`s (empty when none declared). */
@@ -718,6 +719,19 @@ function defaultExport(ctx: FileCtx): ts.ClassDeclaration | ts.FunctionDeclarati
   return null
 }
 
+/** Find the source module of a package-local default re-export. */
+function defaultReExport(ctx: FileCtx): string | undefined {
+  for (const stmt of ctx.sf.statements) {
+    if (ts.isExportDeclaration(stmt) && !stmt.isTypeOnly && stmt.moduleSpecifier && ts.isStringLiteral(stmt.moduleSpecifier)
+      && stmt.exportClause && ts.isNamedExports(stmt.exportClause)
+      && stmt.exportClause.elements.some(spec => !spec.isTypeOnly && spec.name.text === 'default'
+        && (spec.propertyName?.text ?? 'default') === 'default')) {
+      return stmt.moduleSpecifier.text
+    }
+  }
+  return undefined
+}
+
 /** Find the exported `apply` function declaration in the entry file, or null. */
 function applyExport(ctx: FileCtx): ts.FunctionDeclaration | null {
   for (const stmt of ctx.sf.statements) {
@@ -762,12 +776,18 @@ export function collectConfigCatalog(scanRoot: string = root): CatalogEntry[] {
   const world: World = { scanRoot, cache, pkgDirByName, pkgExportsByName }
 
   for (const { dir, pkg } of manifests) {
-    const entryRel = `${dir}/src/index.ts`
+    // The entry is the source of the built `lib/index.js`, resolved like a local `./src/index.js` import.
+    const entryPath = resolveLocal(resolve(scanRoot, dir, 'package.json'), './src/index.js')
+    if (entryPath === undefined) {
+      violations.push(`${pkg}: entry ${dir}/src/index.js has no source module.`)
+      continue
+    }
+    const entryRel = relative(scanRoot, entryPath).split(sep).join('/')
     let ctx: FileCtx
     try {
-      ctx = loadFile(resolve(scanRoot, entryRel), entryRel, cache)
+      ctx = loadFile(entryPath, entryRel, cache)
     } catch {
-      // A package without src/index.ts cannot be classified — that is the
+      // A package without a readable entry cannot be classified — that is the
       // violation itself; nothing else in this loop body can run without it.
       violations.push(`${pkg}: entry ${entryRel} is missing or unreadable.`)
       continue
@@ -776,7 +796,21 @@ export function collectConfigCatalog(scanRoot: string = root): CatalogEntry[] {
     // Classify, mirroring the Loader's unwrapExports: the default export IS
     // the plugin when present; else an exported `apply` makes the module
     // namespace the plugin; else the package is a plain library.
+    const reExport = defaultReExport(ctx)
+    if (reExport !== undefined) {
+      const target = reExport.startsWith('.') ? resolveLocal(ctx.abs, reExport) : undefined
+      const targetRel = target === undefined ? '' : relative(scanRoot, target).split(sep).join('/')
+      if (target === undefined || !targetRel.startsWith(`${dir}/`)) {
+        violations.push(`${pkg}: default re-export '${reExport}' in ${entryRel} must resolve inside ${dir}.`)
+        continue
+      }
+      ctx = loadFile(target, targetRel, cache)
+    }
     const dflt = defaultExport(ctx)
+    if (reExport !== undefined && dflt === null) {
+      violations.push(`${pkg}: default re-export '${reExport}' in ${entryRel} must name a class or function in ${ctx.rel}.`)
+      continue
+    }
     const apply = applyExport(ctx)
     let pluginClass: ts.ClassDeclaration | null = null
     let configParam: ts.ParameterDeclaration | undefined
@@ -815,7 +849,7 @@ export function collectConfigCatalog(scanRoot: string = root): CatalogEntry[] {
 
     // Resolve the config type and paste its package-local transitive closure.
     if (!configParam.type || !ts.isTypeReferenceNode(configParam.type) || !ts.isIdentifier(configParam.type.typeName)) {
-      violations.push(`${pkg}: config parameter type (${pointer(entryRel, ctx.sf, configParam)}) is not a plain type-name reference; declare a named config type.`)
+      violations.push(`${pkg}: config parameter type (${pointer(ctx.rel, ctx.sf, configParam)}) is not a plain type-name reference; declare a named config type.`)
       continue
     }
     const typeName = configParam.type.typeName.text

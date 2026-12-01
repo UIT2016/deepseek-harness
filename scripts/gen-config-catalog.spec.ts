@@ -86,6 +86,25 @@ export function apply(ctx: unknown, config: Config): void {}
       .toEqual(new Set(['enabled', 'nested', 'nested.current']))
   })
 
+  it('classifies a package by its hand-written src/index.js Host entry', () => {
+    const { root, write } = fixture()
+    write('packages/test/library/package.json', JSON.stringify({
+      name: '@test/library', exports: { '.': { types: './lib/types/client/index.d.ts', default: './lib/index.js' } },
+    }))
+    write('packages/test/library/src/client/index.ts', 'export const value = 1\n')
+    write('packages/test/library/src/index.js', 'export function apply() {}\n')
+
+    const entry = collectConfigCatalog(root).find(candidate => candidate.pkg === '@test/library')
+    expect(entry).toMatchObject({ entry: 'packages/test/library/src/index.js', kind: 'no-config' })
+  })
+
+  it('rejects a package whose ./src/index.js resolves to no source module', () => {
+    const { root, write } = fixture()
+    write('packages/test/empty/package.json', JSON.stringify({ name: '@test/empty' }))
+
+    expect(() => collectConfigCatalog(root)).toThrow('@test/empty: entry packages/test/empty/src/index.js has no source module.')
+  })
+
   it('rejects recursive field spreads and dynamic object factories', () => {
     const { root, write } = fixture()
     const source = (fields: string) => `
@@ -180,7 +199,10 @@ export const Shared = Schema.object({ ...Shared.dict, mode: Schema.string() })
     expect(new Set(provider?.schemaKeys)).toEqual(new Set(['mode', 'headless', 'endpoint']))
   })
 
-  it.each([false, true])('checks a class Config imported from a sibling module (invalid field: %s)', (invalid) => {
+  it.each([
+    { reExport: false, invalid: false }, { reExport: false, invalid: true },
+    { reExport: true, invalid: false }, { reExport: true, invalid: true },
+  ])('checks a class Config imported from a sibling module (re-export: $reExport, invalid field: $invalid)', ({ reExport, invalid }) => {
     const { root, write } = fixture()
     write('packages/test/provider/src/config.ts', `
 import Schema from '@deepseek-ai/schemastery'
@@ -190,7 +212,8 @@ export interface Config {
 }
 export const Config = Schema.object({ ${invalid ? 'hidden' : 'limit'}: Schema.number() })
 `)
-    write('packages/test/provider/src/index.ts', `
+    if (reExport) write('packages/test/provider/src/index.ts', "export { default } from './host.ts'\n")
+    write(reExport ? 'packages/test/provider/src/host.ts' : 'packages/test/provider/src/index.ts', `
 import { Config } from './config.ts'
 export default class Provider {
   static Config = Config
@@ -201,7 +224,7 @@ export default class Provider {
       expect(() => collectConfigCatalog(root)).toThrow("schema validates key 'hidden' but config type 'Config' declares no such member")
     } else {
       const provider = collectConfigCatalog(root).find(entry => entry.pkg === '@test/provider')
-      expect(provider?.schemaKeys).toEqual(['limit'])
+      expect(provider).toMatchObject({ entry: 'packages/test/provider/src/index.ts', kind: 'config', schemaKeys: ['limit'] })
     }
   })
 
