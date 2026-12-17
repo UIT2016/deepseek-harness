@@ -6,6 +6,7 @@ import LlmRuntime, { createAssistantMessage, createDeveloperMessage, createMessa
 import type { GenerateOptions, ToolSchema, ToolUpdate } from '@deepseek-ai/dsh-llm'
 import * as LlmPiAi from '@deepseek-ai/dsh-llm-pi-ai'
 import type { Api, Model } from '@earendil-works/pi-ai'
+import type { PiAiCompatProfile } from '../src/catalog.ts'
 import { resolveProfiles } from '../src/config.ts'
 import { memoryAuth } from './auth-double.ts'
 import { conversationUpdates } from '../src/models.ts'
@@ -53,7 +54,9 @@ describe('conversation capability mapping', () => {
 
 afterEach(closeMockServers)
 
-async function send(provider: string, modelId: string, options: Omit<GenerateOptions, 'provider' | 'model'>, apiKey = 'fixture-key') {
+async function send(
+  provider: string, modelId: string, options: Omit<GenerateOptions, 'provider' | 'model'>, apiKey = 'fixture-key', compat?: PiAiCompatProfile,
+) {
   const server = await mockServer([{ status: 401, body: JSON.stringify({ error: { message: 'fixture rejection' } }) }])
   const ctx = new Context()
   const runtime = ctx.plugin(LlmRuntime)
@@ -61,7 +64,9 @@ async function send(provider: string, modelId: string, options: Omit<GenerateOpt
     await runtime
     // The serializer requires an API key even though the local server does not authenticate.
     const adapter = new LlmPiAi.PiAiAdapter({
-      profiles: () => resolveProfiles({ [provider]: { baseURL: server.url, apiKeyEnv: 'PI_CONVERSATION_TEST_KEY', transport: 'sse' } }),
+      profiles: () => resolveProfiles({ [provider]: {
+        baseURL: server.url, apiKeyEnv: 'PI_CONVERSATION_TEST_KEY', transport: 'sse', ...compat === undefined ? {} : { compat },
+      } }),
       resolveApiKey: () => Promise.resolve(apiKey),
       auth: memoryAuth(),
     })
@@ -190,6 +195,7 @@ describe('serialized conversation updates', () => {
   })
 
   it.each([
+    { provider: 'deepseek', modelId: 'deepseek-flash', field: 'messages', role: 'system' },
     { provider: 'moonshotai', modelId: 'kimi-k3', field: 'messages', role: 'system' },
     { provider: 'openai', modelId: 'gpt-5.4', field: 'input', role: 'developer' },
   ])('preserves update placement through $provider', async ({ provider, modelId, field, role }) => {
@@ -206,6 +212,25 @@ describe('serialized conversation updates', () => {
       expect.objectContaining({ role, content: 'updated\n\nrule' }),
       expect.objectContaining({ role: 'user' }),
     ])
+  })
+
+  it('keeps optional Groq tool parameters optional on the wire', async () => {
+    const parameters = { type: 'object', properties: { filter: { type: 'string' } } }
+    const { requests } = await send('groq', 'openai/gpt-oss-120b', {
+      messages: [user('search')], tools: [{ ...added, parameters }],
+    })
+    expect(requests[0]).toHaveProperty('tools.0.function.parameters', parameters)
+    expect(requests[0]).not.toHaveProperty('tools.0.function.strict')
+  })
+
+  it('sends a late system message as a reminder on DeepSeek V4 Pro', async () => {
+    const { requests } = await send('deepseek', 'deepseek-v4-pro', {
+      messages: [system('initial'), user('first'), system('updated')],
+    })
+    expect(requests[0]).toMatchObject({ messages: [
+      { role: 'system', content: 'initial' }, { role: 'user', content: [{ type: 'text', text: 'first' }] },
+      { role: 'user', content: '<system-reminder>\nupdated\n</system-reminder>' },
+    ] })
   })
 
   it('keeps system reminders in history and current tools on unsupported routes', async () => {
@@ -250,28 +275,29 @@ describe('historical tool availability on the wire', () => {
     })
   })
 
-  it('loads Codex tool additions through additional-tool declarations', async () => {
+  it('declares Codex tools and their additions as additional-tools input items', async () => {
     // Codex extracts an account id from the token before contacting the mock server.
     const payload = Buffer.from(JSON.stringify({ 'https://api.openai.com/auth': { chatgpt_account_id: 'fixture-account' } })).toString('base64url')
     const token = `e30.${payload}.fixture`
     const update = addition()
-    const { requests } = await send('openai-codex', 'gpt-5.6-luna', {
+    const { requests } = await send('openai-codex', 'gpt-5.6-sol', {
       messages: [user('first'), update], tools: [baseline, added],
       toolHistory: { tools: [baseline], updates: [{ messageId: update.id, additions: [added] }] },
     }, token)
     expect(requests).toHaveLength(1)
-    // pi-ai declares both the baseline and the newly available tool as
-    // `additional_tools` developer items rather than a tool-search exchange.
+    expect(requests[0]).not.toHaveProperty('tools')
     expect(requests[0]).toMatchObject({
       input: [
-        expect.objectContaining({ type: 'additional_tools', role: 'developer', tools: [
-          expect.objectContaining({ type: 'function', name: 'read' }),
-        ] }),
+        { type: 'additional_tools', role: 'developer', tools: [{ type: 'function', name: 'read' }] },
         { role: 'user', content: [{ type: 'input_text', text: 'first' }] },
-        expect.objectContaining({ role: 'developer' }),
-        expect.objectContaining({ type: 'additional_tools', role: 'developer', tools: [
-          expect.objectContaining({ type: 'function', name: 'search', description: added.description, parameters: added.parameters }),
-        ] }),
+        {
+          role: 'developer',
+          content: 'This is an incremental tools update. Previously declared tools remain available unless explicitly marked unavailable.'
+            + ' A tool declared again here is available again, and its latest definition replaces the earlier one.',
+        },
+        { type: 'additional_tools', role: 'developer', tools: [
+          { type: 'function', name: 'search', description: added.description, parameters: added.parameters },
+        ] },
         { role: 'developer', content: 'Instruction one.\n\nInstruction two.' },
       ],
     })
@@ -294,21 +320,32 @@ describe('historical tool availability on the wire', () => {
     ] })
   })
 
+  it('sends the current tools through a catalog Anthropic route that turns tool changes off', async () => {
+    const remove = createDeveloperMessage({ source: { kind: 'tool-registry' }, content: [{ type: 'tool-removal', toolName: 'search' }] })
+    const { requests } = await send('anthropic', 'claude-opus-4-8', {
+      messages: [user('first'), remove], tools: [baseline],
+      toolHistory: { tools: [baseline, added], updates: [{ messageId: remove.id, additions: [] }] },
+    }, 'fixture-key', { supportsMidConvoToolChanges: false })
+    expect(requests).toHaveLength(1)
+    expect((requests[0] as { tools: { name: string }[] }).tools.map(tool => tool.name)).toEqual(['read'])
+    expect(JSON.stringify(requests[0])).not.toContain('tool_removal')
+  })
+
   it('rebuilds the Responses baseline after its immediate tool is removed', async () => {
     const update = addition()
     const remove = createDeveloperMessage({ source: { kind: 'tool-registry' }, content: [{ type: 'tool-removal', toolName: 'read' }] })
-    const { requests } = await send('openai', 'gpt-5.4', {
+    const { requests } = await send('openai', 'gpt-5.6-sol', {
       messages: [user('first'), update, remove], tools: [added],
       toolHistory: { tools: [baseline], updates: [
         { messageId: update.id, additions: [added] }, { messageId: remove.id, additions: [] },
       ] },
     })
     expect(requests).toHaveLength(1)
-    expect(requests[0]).toHaveProperty('tools', [expect.objectContaining({ name: 'search' })])
-    // The rebuilt baseline carries the surviving declaration, so the announcement
-    // text that preceded the removal is folded away rather than replayed.
+    expect(requests[0]).not.toHaveProperty('tools')
     expect(requests[0]).toHaveProperty('input', [
+      { type: 'additional_tools', role: 'developer', tools: [expect.objectContaining({ name: 'search' })] },
       { role: 'user', content: [{ type: 'input_text', text: 'first' }] },
+      { role: 'developer', content: 'Instruction one.\n\nInstruction two.' },
     ])
     expect(JSON.stringify(requests[0])).not.toContain('tool_removal')
     expect(JSON.stringify(requests[0])).not.toContain('Read a file')
